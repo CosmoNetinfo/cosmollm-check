@@ -240,13 +240,30 @@ def detect_gpus(hw: Hardware) -> None:
     if platform.system() == "Darwin" and platform.machine() == "arm64":
         hw.unified = True
         hw.notes.append("Apple Silicon: CPU e GPU usano la stessa memoria (stima: 70% utilizzabile).")
-    # Windows senza nvidia-smi: Windows non riporta in modo affidabile oltre 4 GB di VRAM
-    if platform.system() == "Windows" and not hw.gpus:
-        names = _run(["powershell", "-NoProfile", "-Command",
-                      "(Get-CimInstance Win32_VideoController).Name -join '; '"], timeout=15)
-        if names:
-            hw.notes.append(f"Scheda video rilevata: {names}. La VRAM non e' leggibile in modo affidabile: "
-                            "indicala tu con --vram (ad esempio --vram 8).")
+    # Windows: la VRAM delle schede non NVIDIA si legge dal registro (il valore di WMI si ferma a 4 GB)
+    if platform.system() == "Windows":
+        ps = ("Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\"
+              "{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue | ForEach-Object { "
+              "$m = $_.'HardwareInformation.qwMemorySize'; if ($m -is [array]) { $m = [BitConverter]::ToInt64($m,0) }; "
+              "\"$($_.DriverDesc)|$m\" }")
+        out = _run(["powershell", "-NoProfile", "-Command", ps], timeout=20)
+        names = []
+        for line in out.splitlines():
+            if "|" not in line:
+                continue
+            name, _, mem = line.partition("|")
+            names.append(name.strip())
+            if not mem.strip().isdigit():
+                continue
+            vram = int(mem) / 1024**3
+            low = name.lower()
+            if vram < 1.5 or "nvidia" in low and hw.gpus or "microsoft" in low:
+                continue
+            if not any(g.name == name.strip() for g in hw.gpus):
+                hw.gpus.append(Gpu(name.strip(), vram))
+        if not hw.gpus and names:
+            hw.notes.append("Scheda video rilevata (" + "; ".join(names) + ") ma la VRAM non e' leggibile: "
+                            "indicala tu a mano (le schede integrate usano la RAM di sistema).")
 
 
 def detect_hardware() -> Hardware:
@@ -614,6 +631,36 @@ def near_miss(models: List[Model], hw: Hardware, ctx: int, n: int = 3) -> List[T
     return out[:n]
 
 
+@dataclass
+class Analysis:
+    arena: List[Fit]
+    trending: List[Fit]
+    miss: list
+    date: str
+
+
+def analyze(hw: Hardware, ctx: int = 8192, top: int = 10, include_finetunes: bool = False,
+            refresh: bool = False, offline: bool = False, progress=None) -> Analysis:
+    """Scarica il catalogo, lo confronta con l'hardware e restituisce i risultati.
+    progress(msg) e' una funzione opzionale che riceve i messaggi di avanzamento."""
+    say = progress or (lambda m: None)
+    say("Scarico la classifica Arena e cerco i modelli su Hugging Face...")
+    arena_models, arena_date = load_arena(120, include_finetunes, refresh, offline)
+    say("Leggo i modelli in tendenza...")
+    trending_models = load_trending(include_finetunes, refresh, offline)
+    if not arena_models and not trending_models:
+        raise RuntimeError("nessun dato disponibile: collegati a internet e riprova")
+    arena_fits = rank_fits(arena_models, hw, ctx)
+    trend_fits = rank_fits(trending_models, hw, ctx)
+    if not offline:
+        say("Leggo le dimensioni reali dei file di ogni modello...")
+        arena_fits = rank_fits_refined(refine(arena_fits[:top + 6], hw, ctx), hw)
+        trend_fits = rank_fits_refined(refine(trend_fits[:max(3, top // 2) + 4], hw, ctx), hw)
+    fitted = {f.model.repo for f in arena_fits}
+    miss = [x for x in near_miss(arena_models, hw, ctx, 8) if x[0].repo not in fitted][:3]
+    return Analysis(arena_fits, trend_fits, miss, arena_date)
+
+
 # ----------------------------------------------------------------------------
 # Output
 # ----------------------------------------------------------------------------
@@ -771,22 +818,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     try:
-        arena_models, arena_date = load_arena(120, a.include_finetunes, a.refresh, a.offline)
-        trending_models = load_trending(a.include_finetunes, a.refresh, a.offline)
+        res = analyze(hw, a.ctx, a.top, a.include_finetunes, a.refresh, a.offline)
     except RuntimeError as e:
         print(f"Impossibile scaricare i dati ({e}). Riprova piu' tardi o usa --offline.", file=sys.stderr)
         return 3
-    if not arena_models and not trending_models:
-        print("Nessun dato disponibile. Collegati a internet e riprova (oppure --refresh).", file=sys.stderr)
-        return 3
-
-    arena_fits = rank_fits(arena_models, hw, a.ctx)
-    trend_fits = rank_fits(trending_models, hw, a.ctx)
-    if not a.offline:
-        arena_fits = rank_fits_refined(refine(arena_fits[:a.top + 6], hw, a.ctx), hw)
-        trend_fits = rank_fits_refined(refine(trend_fits[:max(3, a.top // 2) + 4], hw, a.ctx), hw)
-    fitted = {f.model.repo for f in arena_fits}
-    miss = [x for x in near_miss(arena_models, hw, a.ctx, 8) if x[0].repo not in fitted][:3]
+    arena_fits, trend_fits, miss, arena_date = res.arena, res.trending, res.miss, res.date
 
     if a.json:
         def enc(f: Fit) -> dict:

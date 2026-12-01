@@ -1,0 +1,55 @@
+name: Programma portable
+
+# Costruisce i programmi portable (nessuna installazione, nessun Python richiesto)
+# per Windows, macOS e Linux. Parte quando pubblichi una release o a mano da "Actions".
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            file: CosmoLLM-Check-Windows.exe
+            dist: dist/CosmoLLM-Check.exe
+          - os: macos-latest
+            file: CosmoLLM-Check-macOS.zip
+            dist: dist/CosmoLLM-Check.app
+          - os: ubuntu-latest
+            file: CosmoLLM-Check-Linux
+            dist: dist/CosmoLLM-Check
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test
+        run: python -m unittest discover -s tests
+      - name: Installa PyInstaller
+        run: pip install pyinstaller
+      - name: Costruisci
+        run: pyinstaller --noconfirm --onefile --windowed --name CosmoLLM-Check cosmollm_gui.py
+      - name: Prepara il file (macOS)
+        if: runner.os == 'macOS'
+        run: ditto -c -k --keepParent dist/CosmoLLM-Check.app CosmoLLM-Check-macOS.zip
+      - name: Prepara il file (Windows e Linux)
+        if: runner.os != 'macOS'
+        shell: bash
+        run: cp "${{ matrix.dist }}" "${{ matrix.file }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.file }}
+          path: ${{ matrix.file }}
+      - name: Allega alla release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.file }}
